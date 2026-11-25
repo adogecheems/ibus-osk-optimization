@@ -11,13 +11,13 @@ A GNOME Shell 51 extension for the on-screen keyboard with IBus. Tested on GNOME
 Download the extension ZIP from [Releases](https://github.com/adogecheems/ibus-osk-optimization/releases/latest) and install it with GNOME Extensions or run:
 
 ```sh
-gnome-extensions install ibus-osk-optimization-v9.shell-extension.zip
+gnome-extensions install ibus-osk-optimization-v9.1.shell-extension.zip
 ```
 
 If you previously installed the local build, disable `ibus-osk-optimization@local` before enabling the published build. On Wayland, log out and back in to load the new extension, then enable **IBus OSK Optimization** in the Extensions app or run:
 
 ```sh
-gnome-extensions enable ibus-osk-optimization@mmoe.work
+gnome-extensions enable ibus-osk-optimization@gnome.mmoe.work
 ```
 
 Enable **Screen Keyboard** under **Settings → Accessibility → Typing** if you want the on-screen keyboard available without a touchscreen. The Chinese/English toggle requires an IBus Rime input source.

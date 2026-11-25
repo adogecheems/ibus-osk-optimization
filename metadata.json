@@ -1,5 +1,5 @@
 {
-  "uuid": "ibus-osk-optimization@mmoe.work",
+  "uuid": "ibus-osk-optimization@gnome.mmoe.work",
   "name": "IBus OSK Optimization",
   "description": "Shows Pinyin composition and IBus candidates on the GNOME on-screen keyboard. Includes candidate paging, a fixed Chinese/English toggle for IBus Rime, and lowercase input by default.",
   "shell-version": [
