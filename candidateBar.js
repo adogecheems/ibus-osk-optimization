@@ -47,7 +47,7 @@ function restoreHeight(actor, values) {
         actor.min_height_set, actor.natural_height_set] = values;
 }
 
-export const CandidateBar = GObject.registerClass(class IbusOskCandidateBar extends St.Widget {
+export const CandidateBar = GObject.registerClass(class IbusOskOptimizationCandidateBar extends St.Widget {
     _init(keyboard, changePage, toggleMode, queueRefresh) {
         super._init({x_expand: true});
         const row = keyboard._suggestions;
@@ -109,8 +109,7 @@ export const CandidateBar = GObject.registerClass(class IbusOskCandidateBar exte
         this.add_child(row);
         this.add_child(pager);
         const keys = keyboard._aspectContainer;
-        keys.connectObject('notify::x', () => this.queue_relayout(),
-            'notify::width', () => this.queue_relayout(), this);
+        keys.connectObject('notify::allocation', () => this.queue_relayout(), this);
         for (const actor of [row, preedit, pager]) {
             actor.connectObject('style-changed', () => {
                 if (!this._measuring)
@@ -191,18 +190,19 @@ export const CandidateBar = GObject.registerClass(class IbusOskCandidateBar exte
         const width = box.get_width();
         const height = box.get_height();
         const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
-        const keys = this._keyboard?._aspectContainer;
-        const start = keys?.width > 0 ? Math.clamp(keys.x - this.x, 0, width) : 0;
-        const keyWidth = keys?.width > 0 ? Math.min(keys.width, width - start) : width;
-        const [, pagerNatural] = pager.get_preferred_width(-1);
-        const pagerWidth = Math.min(pagerNatural, keyWidth * 0.35);
-        // The arrows follow the keys. The mode button uses the fixed right
-        // edge of the bar, including while GNOME is rebuilding the key grid.
-        const pagerLeft = Math.min(start + keyWidth - pagerWidth,
-            Math.max(0, width - pagerNatural));
-        const reserved = Math.max(0, start + keyWidth - pagerLeft);
-        const gutter = Math.max(reserved, Math.min(keyWidth * 0.25,
-            Math.max(120 * scale, reserved + 8 * scale)));
+        const keys = this._keyboard._aspectContainer.get_allocation_box();
+        const allocatedKeyWidth = keys.get_width();
+        const start = allocatedKeyWidth > 0 ? Math.clamp(keys.x1 - box.x1, 0, width) : 0;
+        const keyWidth = allocatedKeyWidth > 0 ? Math.min(allocatedKeyWidth, width - start) : width;
+        const [pagerMin, pagerNatural] = pager.get_preferred_width(-1);
+        const pagerWidth = Math.min(keyWidth,
+            Math.max(pagerMin, Math.min(pagerNatural, keyWidth * 0.35)));
+        // Align the mode button above the rightmost keys, even when the
+        // keyboard grid is narrower than the bar.
+        const pagerRight = start + keyWidth;
+        const pagerLeft = pagerRight - pagerWidth;
+        const gutter = Math.max(pagerWidth, Math.min(keyWidth * 0.25,
+            Math.max(120 * scale, pagerWidth + 8 * scale)));
         const [, natural] = row.get_preferred_width(-1);
         const rowWidth = Math.min(natural, Math.max(0, keyWidth - 2 * gutter));
         const left = Math.round(start + (keyWidth - rowWidth) / 2);
@@ -211,7 +211,7 @@ export const CandidateBar = GObject.registerClass(class IbusOskCandidateBar exte
         preedit.allocate(new Clutter.ActorBox({x1: start, y1: 0,
             x2: start + gutter, y2: height}));
         pager.allocate(new Clutter.ActorBox({x1: pagerLeft, y1: 0,
-            x2: width, y2: height}));
+            x2: pagerRight, y2: height}));
 
         alignText(this.label.clutter_text, this, height, true);
         for (const button of row.get_children()) {

@@ -3,7 +3,7 @@
 A GNOME Shell 51 extension for the on-screen keyboard with IBus. Tested on GNOME Shell 51.1 under Wayland.
 
 - Displays Pinyin composition next to the candidate list and adds candidate paging.
-- Adds a fixed Chinese/English toggle for IBus Rime at the right of the candidate bar.
+- Adds a fixed Chinese/English toggle for IBus Rime above the right edge of the keyboard keys.
 - Suppresses automatic capitalization on the on-screen keyboard. Manual Shift and Caps Lock remain available.
 
 ## Install
@@ -24,7 +24,7 @@ Enable **Screen Keyboard** under **Settings → Accessibility → Typing** if yo
 
 ## 中文
 
-此扩展适用于 GNOME Shell 51。屏幕键盘上方会显示拼音、候选词和翻页按钮。使用 IBus Rime（中州韵）时，点击候选栏最右端的「中／英」即可切换。键盘默认小写，可用 Shift 手动输入大写。
+此扩展适用于 GNOME Shell 51。屏幕键盘上方会显示拼音、候选词和翻页按钮。使用 IBus Rime（中州韵）时，点击键区右上角的「中／英」即可切换。键盘默认小写，可用 Shift 手动输入大写。
 
 从 Releases 下载 ZIP 并安装。曾安装本地版的用户请先禁用 `ibus-osk-optimization@local`，再启用公开版。Wayland 会话下，安装后需要注销并重新登录。
 
