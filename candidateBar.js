@@ -37,6 +37,24 @@ function alignText(text, bar, height, composition = false) {
     text.translation_y = Math.round(shift * scale) / scale;
 }
 
+function barBounds(start, keyWidth, scale, count, [minimum, natural], [pagerMin, pagerNatural]) {
+    const pagerWidth = Math.min(keyWidth,
+        Math.max(pagerMin, Math.min(pagerNatural, keyWidth * 0.35)));
+    // Align the mode button above the rightmost keys, even when the
+    // keyboard grid is narrower than the bar.
+    const pagerRight = start + keyWidth;
+    const pagerLeft = pagerRight - pagerWidth;
+    const gutter = Math.max(pagerWidth, Math.min(keyWidth * 0.25,
+        Math.max(120 * scale, pagerWidth + 8 * scale)));
+    const centeredWidth = Math.max(0, keyWidth - 2 * gutter);
+    const candidateSpace = keyWidth - pagerWidth;
+    const touchWidth = Math.min(count * 38 * scale, candidateSpace - 48 * scale);
+    const rowWidth = Math.min(natural, candidateSpace, Math.max(centeredWidth, minimum, touchWidth));
+    const centeredLeft = Math.round(start + (keyWidth - rowWidth) / 2);
+    const left = Math.max(start, Math.min(centeredLeft, pagerLeft - rowWidth));
+    return {preeditEnd: Math.min(start + gutter, left), left, rowWidth, pagerLeft, pagerRight};
+}
+
 // Allocate the aspect-constrained keys first so the candidate bar can use
 // their current bounds in the same layout pass.
 const KeyboardContent = GObject.registerClass(class IbusOskKeyboardContent extends St.Widget {
@@ -120,38 +138,45 @@ export const CandidateBar = GObject.registerClass(class IbusOskOptimizationCandi
         Object.assign(this, {row, preedit, label, pager, modeButton, previousButton, nextButton});
         this._originalRow = {expand: row.x_expand, clip: row.clip_to_allocation,
             hadClass: row.has_style_class_name('ibus-osk-candidates')};
-        // Keep the Pinyin outside the native Suggestions actor: clear() and
-        // setVisible() must continue to affect candidate buttons only.
-        const keys = keyboard._aspectContainer;
-        this._content = new KeyboardContent(this, keys);
-        keyboard.insert_child_below(this._content, row);
-        keyboard.remove_child(row);
-        keyboard.remove_child(keys);
-        this._content.add_child(this);
-        this._content.add_child(keys);
         this.add_child(preedit);
-        row.x_expand = true;
-        row.clip_to_allocation = true;
-        row.add_style_class_name('ibus-osk-candidates');
-        this.add_child(row);
         this.add_child(pager);
         this._heightProbe = new St.BoxLayout({
-            style_class: row.style_class,
+            style_class: `${row.style_class} ibus-osk-candidates`,
             visible: false,
         });
         this._heightProbe.add_child(new St.Button({label: SAMPLE}));
         this.add_child(this._heightProbe);
 
-        row.connectObject('child-added', (_row, button) => this._prepareCandidate(button), this);
-        for (const button of row.get_children())
-            this._prepareCandidate(button);
-
         for (const actor of [this._heightProbe, pager])
             actor.connectObject('style-changed', queueRefresh, this);
     }
 
+    attach() {
+        const {row, _keyboard: keyboard} = this;
+        const keys = keyboard._aspectContainer;
+        if (row.get_parent() !== keyboard || keys?.get_parent() !== keyboard)
+            throw new Error('Unexpected GNOME keyboard hierarchy');
+
+        const children = keyboard.get_children();
+        this._rowIndex = children.indexOf(row);
+        this._keysIndex = children.indexOf(keys);
+        this._content = new KeyboardContent(this, keys);
+        keyboard.insert_child_below(this._content, row);
+        this._content.add_child(this);
+        keyboard.remove_child(row);
+        this.insert_child_below(row, this.pager);
+        keyboard.remove_child(keys);
+        this._content.add_child(keys);
+        row.x_expand = true;
+        row.clip_to_allocation = true;
+        row.add_style_class_name('ibus-osk-candidates');
+        row.connectObject('child-added', (_row, button) => this._prepareCandidate(button), this);
+        for (const button of row.get_children())
+            this._prepareCandidate(button);
+    }
+
     _prepareCandidate(button) {
-        const child = button.get_child();
+        const child = button.get_child?.();
         const text = child?.clutter_text ?? child;
         if (!(text instanceof Clutter.Text) || this._originalCandidates.has(text))
             return;
@@ -165,9 +190,14 @@ export const CandidateBar = GObject.registerClass(class IbusOskOptimizationCandi
 
     detach() {
         const {row, _keyboard: keyboard, _originalRow: original} = this;
+        const content = this._content;
+        if (!content) {
+            this.destroy();
+            return;
+        }
         row.disconnectObject(this);
         for (const button of row.get_children()) {
-            const child = button.get_child();
+            const child = button.get_child?.();
             const text = child?.clutter_text ?? child;
             const saved = this._originalCandidates.get(text);
             if (saved) {
@@ -175,17 +205,25 @@ export const CandidateBar = GObject.registerClass(class IbusOskOptimizationCandi
                 text.translation_y = saved.translation;
             }
         }
-        this.remove_child(row);
         const keys = keyboard._aspectContainer;
-        const content = this._content;
-        content.remove_child(keys);
-        keyboard.insert_child_below(row, content);
-        keyboard.insert_child_above(keys, content);
-        content.destroy();
+        // Both native actors must survive even if attach() stopped halfway.
+        for (const actor of [row, keys]) {
+            if (actor.get_parent() !== keyboard)
+                actor.get_parent()?.remove_child(actor);
+        }
+        content.get_parent()?.remove_child(content);
+        const moved = [[this._rowIndex, row], [this._keysIndex, keys]];
+        for (const [index, actor] of moved.sort(([a], [b]) => a - b)) {
+            if (!actor.get_parent())
+                keyboard.insert_child_at_index(actor, index);
+        }
         row.x_expand = original.expand;
         row.clip_to_allocation = original.clip;
         if (!original.hadClass)
             row.remove_style_class_name('ibus-osk-candidates');
+        if (!this.get_parent())
+            this.destroy();
+        content.destroy();
     }
 
     setComposition(text, candidates) {
@@ -235,32 +273,20 @@ export const CandidateBar = GObject.registerClass(class IbusOskOptimizationCandi
         const allocatedKeyWidth = keys.get_width();
         const start = allocatedKeyWidth > 0 ? Math.clamp(keys.x1 - box.x1, 0, width) : 0;
         const keyWidth = allocatedKeyWidth > 0 ? Math.min(allocatedKeyWidth, width - start) : width;
-        const [pagerMin, pagerNatural] = pager.get_preferred_width(-1);
-        const pagerWidth = Math.min(keyWidth,
-            Math.max(pagerMin, Math.min(pagerNatural, keyWidth * 0.35)));
-        // Align the mode button above the rightmost keys, even when the
-        // keyboard grid is narrower than the bar.
-        const pagerRight = start + keyWidth;
-        const pagerLeft = pagerRight - pagerWidth;
-        const gutter = Math.max(pagerWidth, Math.min(keyWidth * 0.25,
-            Math.max(120 * scale, pagerWidth + 8 * scale)));
-        const [minimum, natural] = row.get_preferred_width(-1);
-        const centeredWidth = Math.max(0, keyWidth - 2 * gutter);
         const candidates = row.get_children().filter(button => button.visible);
-        const candidateSpace = keyWidth - pagerWidth;
-        const touchWidth = Math.min(candidates.length * 38 * scale, candidateSpace - 48 * scale);
-        const rowWidth = Math.min(natural, candidateSpace, Math.max(centeredWidth, minimum, touchWidth));
-        const left = Math.min(Math.round(start + (keyWidth - rowWidth) / 2), pagerLeft - rowWidth);
+        const {preeditEnd, left, rowWidth, pagerLeft, pagerRight} = barBounds(
+            start, keyWidth, scale, candidates.length,
+            row.get_preferred_width(-1), pager.get_preferred_width(-1));
         row.allocate(new Clutter.ActorBox({x1: left, y1: 0,
             x2: left + rowWidth, y2: height}));
         preedit.allocate(new Clutter.ActorBox({x1: start, y1: 0,
-            x2: Math.min(start + gutter, left), y2: height}));
+            x2: preeditEnd, y2: height}));
         pager.allocate(new Clutter.ActorBox({x1: pagerLeft, y1: 0,
             x2: pagerRight, y2: height}));
 
         alignText(this.label.clutter_text, this, height, true);
         for (const button of candidates) {
-            const child = button.get_child();
+            const child = button.get_child?.();
             const text = child?.clutter_text ?? child;
             if (text instanceof Clutter.Text)
                 alignText(text, this, height);
@@ -268,7 +294,7 @@ export const CandidateBar = GObject.registerClass(class IbusOskOptimizationCandi
         for (const button of pager.get_children()) {
             if (!button.visible)
                 continue;
-            const child = button.get_child();
+            const child = button.get_child?.();
             if (child instanceof St.Label)
                 alignText(child.clutter_text, this, height);
             else

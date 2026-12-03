@@ -11,6 +11,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {getInputSourceManager} from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 
+import {watchKeyboardBlur} from './keyboardBlur.js';
 import {CandidateBar} from './candidateBar.js';
 
 const AUTO_CAPITALIZATION_HINTS = Clutter.InputContentHintFlags.AUTO_CAPITALIZATION |
@@ -28,6 +29,18 @@ function disconnectAll(group) {
     }
 }
 
+function relayoutKeyboard() {
+    const monitor = Main.layoutManager.keyboardMonitor;
+    if (!monitor)
+        return;
+
+    // Measure without resetting the actor's explicit height.
+    const [layoutMin] = this.layout_manager.get_preferred_height(this, -1);
+    const [minimum] = this.get_theme_node().adjust_preferred_height(layoutMin, layoutMin);
+    const target = monitor.height / (monitor.width > monitor.height ? 3 : 4);
+    this.set_size(monitor.width, Math.min(monitor.height, Math.max(target, minimum)));
+}
+
 export default class IbusOskOptimization extends Extension {
     enable() {
         this._keyboards = new Map();
@@ -37,6 +50,15 @@ export default class IbusOskOptimization extends Extension {
         this._clearComposition();
 
         this._injections = new InjectionManager();
+        try {
+            this._enableKeyboard();
+        } catch (error) {
+            this.disable();
+            throw error;
+        }
+    }
+
+    _enableKeyboard() {
         const extension = this;
         this._injections.overrideMethod(Keyboard.Keyboard.prototype, '_updateLevelFromHints', original => {
             return function (userInputHappened) {
@@ -51,27 +73,21 @@ export default class IbusOskOptimization extends Extension {
                 }
             };
         });
-        // Runs synchronously during keyboard construction, before its first
-        // allocation. Covers a11y-created and touch-created keyboard actors.
-        this._injections.overrideMethod(Keyboard.Keyboard.prototype, '_relayout', () => {
-            return function () {
-                extension._attachKeyboard(this);
-                const monitor = Main.layoutManager.keyboardMonitor;
-                if (!monitor)
-                    return;
-
-                // Resetting the explicit height would emit a transient size
-                // change. Measure the underlying layout directly.
-                const [layoutMin] = this.layout_manager.get_preferred_height(this, -1);
-                const [minimum] = this.get_theme_node().adjust_preferred_height(layoutMin, layoutMin);
-                const target = monitor.height / (monitor.width > monitor.height ? 3 : 4);
-                this.set_size(monitor.width, Math.min(monitor.height, Math.max(target, minimum)));
+        // Shell has already bound its native monitor callback when setup starts.
+        this._injections.overrideMethod(Keyboard.Keyboard.prototype, '_setupKeyboard', original => {
+            return function (...args) {
+                original.apply(this, args);
+                try {
+                    extension._attachKeyboard(this);
+                } catch (error) {
+                    // Keep the native keyboard usable if a later attachment fails.
+                    console.error('Could not attach IBus OSK candidate bar', error);
+                }
             };
         });
 
         const theme = St.ThemeContext.get_for_stage(global.stage);
         listen(this._signals, theme, 'changed', () => this._queueRefresh());
-        listen(this._signals, global.stage, 'before-paint', () => this._refreshKeyboardBlur());
         this._ibus = IBusManager.getIBusManager();
         this._inputSources = getInputSourceManager();
         for (const signal of ['current-source-changed', 'sources-changed'])
@@ -84,10 +100,8 @@ export default class IbusOskOptimization extends Extension {
         this._bindPanel();
 
         const keyboard = Main.keyboard.keyboardActor;
-        if (keyboard) {
+        if (keyboard)
             this._attachKeyboard(keyboard);
-            keyboard._relayout();
-        }
     }
 
     disable() {
@@ -95,11 +109,11 @@ export default class IbusOskOptimization extends Extension {
         disconnectAll(this._panelSignals);
         disconnectAll(this._signals);
         for (const [keyboard, bar] of this._keyboards) {
-            keyboard.disconnect(bar.blurDestroyId);
-            bar.detach();
+            this._detachKeyboard(keyboard, bar);
             keyboard._relayout();
         }
         this._keyboards.clear();
+        this._clearComposition();
         if (this._refreshId)
             GLib.source_remove(this._refreshId);
         this._refreshId = 0;
@@ -112,37 +126,54 @@ export default class IbusOskOptimization extends Extension {
         if (this._keyboards.has(keyboard) || !keyboard._suggestions)
             return;
 
-        // Cancel any capitalization request made before the extension loaded.
-        if (keyboard._surroundingTextId) {
-            Main.inputMethod.disconnect(keyboard._surroundingTextId);
-            keyboard._surroundingTextId = 0;
-        }
-        const hints = keyboard._contentHints;
-        if ((hints & AUTO_CAPITALIZATION_HINTS) &&
-            !(hints & Clutter.InputContentHintFlags.UPPERCASE) &&
-            keyboard._currentPage === keyboard._layers.shift)
-            keyboard._updateLevelFromHints(true);
-
         const bar = new CandidateBar(keyboard, direction => this._changePage(direction),
             () => this._getInputMode()?.activate?.(), () => this._queueRefresh());
-        this._keyboards.set(keyboard, bar);
-        bar.blurDestroyId = keyboard.connect_after('destroy', () => {
-            const popup = global.blur_my_shell?._popup;
-            // Removing a keyboard can requeue it during its destroy signal.
-            popup?.forget_detached_actor?.(keyboard);
-        });
-        keyboard.connectObject('destroy', () => {
-            // GNOME only disconnects this in _animateHide; a11y can destroy an
-            // open keyboard directly and otherwise leave a stale callback.
-            keyboard._clearKeyboardRestTimer();
-            if (keyboard._keyboardHeightNotifyId) {
-                Main.layoutManager.keyboardBox.disconnect(keyboard._keyboardHeightNotifyId);
-                keyboard._keyboardHeightNotifyId = 0;
+        try {
+            bar.attach();
+            this._keyboards.set(keyboard, bar);
+            // An instance override leaves the callback Shell bound in _init intact.
+            bar.originalRelayout = Object.getOwnPropertyDescriptor(keyboard, '_relayout');
+            keyboard._relayout = relayoutKeyboard;
+            Main.layoutManager.connectObject('monitors-changed', () => keyboard._relayout(), bar);
+            bar.stopBlur = watchKeyboardBlur(keyboard, bar);
+            keyboard.connectObject('destroy', () => {
+                keyboard._clearKeyboardRestTimer();
+                if (keyboard._keyboardHeightNotifyId) {
+                    Main.layoutManager.keyboardBox.disconnect(keyboard._keyboardHeightNotifyId);
+                    keyboard._keyboardHeightNotifyId = 0;
+                }
+                this._keyboards.delete(keyboard);
+            }, bar);
+            this._renderComposition();
+            bar.setMode(this._getInputMode());
+            keyboard._relayout();
+
+            // Cancel any capitalization request made before the extension loaded.
+            if (keyboard._surroundingTextId) {
+                Main.inputMethod.disconnect(keyboard._surroundingTextId);
+                keyboard._surroundingTextId = 0;
             }
-            this._keyboards.delete(keyboard);
-        }, bar);
-        this._renderComposition();
-        bar.setMode(this._getInputMode());
+            const hints = keyboard._contentHints;
+            if ((hints & AUTO_CAPITALIZATION_HINTS) &&
+                !(hints & Clutter.InputContentHintFlags.UPPERCASE) &&
+                keyboard._currentPage === keyboard._layers.shift)
+                keyboard._updateLevelFromHints(true);
+        } catch (error) {
+            this._detachKeyboard(keyboard, bar);
+            throw error;
+        }
+    }
+
+    _detachKeyboard(keyboard, bar) {
+        this._keyboards.delete(keyboard);
+        if (keyboard._relayout === relayoutKeyboard) {
+            if (bar.originalRelayout)
+                Object.defineProperty(keyboard, '_relayout', bar.originalRelayout);
+            else
+                delete keyboard._relayout;
+        }
+        bar.stopBlur?.();
+        bar.detach();
     }
 
     _queueRefresh() {
@@ -154,23 +185,6 @@ export default class IbusOskOptimization extends Extension {
                 keyboard._relayout();
             return GLib.SOURCE_REMOVE;
         });
-    }
-
-    _refreshKeyboardBlur() {
-        const popup = global.blur_my_shell?._popup;
-        if (!popup?.enabled)
-            return;
-
-        // Blur My Shell can sample an unallocated keyboard before a frame and
-        // miss the next allocation when its position and size stay the same.
-        for (const keyboard of this._keyboards.keys()) {
-            if (!keyboard.visible || !keyboard.mapped || !keyboard.has_allocation())
-                continue;
-            const surface = popup.surfaces?.get(keyboard);
-            if (surface?.actor && !surface.actor.visible && surface.is_visible?.() &&
-                surface.placement?.get_surface_geometry?.() && surface.fade?.get_opacity?.() > 0)
-                surface.queue_update?.();
-        }
     }
 
     _bindPanel() {
@@ -199,7 +213,6 @@ export default class IbusOskOptimization extends Extension {
             });
             connect(`hide-${kind}-text`, () => {
                 this._composition[`${kind}Visible`] = false;
-                this._composition[kind] = '';
                 this._renderComposition();
             });
         }

@@ -22,11 +22,17 @@ gnome-extensions enable ibus-osk-optimization@gnome.mmoe.work
 
 Enable **Screen Keyboard** under **Settings → Accessibility → Typing** if you want the on-screen keyboard available without a touchscreen. The Chinese/English toggle requires an IBus Rime input source.
 
+## Build from source
+
+Run `make pack` from the repository root. It creates and checks `ibus-osk-optimization@gnome.mmoe.work.shell-extension.zip` using `gnome-extensions` and `unzip`.
+
 ## 中文
 
 此扩展适用于 GNOME Shell 51。屏幕键盘上方会显示拼音、候选词和翻页按钮。使用 IBus Rime（中州韵）时，点击键区右上角的「中／英」即可切换。键盘默认小写，可用 Shift 手动输入大写。
 
 从 Releases 下载 ZIP 并安装。曾安装本地版的用户请先禁用 `ibus-osk-optimization@local`，再启用公开版。Wayland 会话下，安装后需要注销并重新登录。
+
+从源码构建时，在仓库根目录运行 `make pack` 即可生成并检查完整安装包。
 
 ## License
 
