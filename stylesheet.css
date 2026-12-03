@@ -26,9 +26,9 @@
 .ibus-osk-arrow { icon-size: 20px; }
 
 .word-suggestions.ibus-osk-candidates StButton {
-    min-width: 32px;
-    margin: 0 2px;
-    padding: 6px 8px;
+    min-width: 0;
+    margin: 0 1px;
+    padding: 6px 4px;
 }
 
 .word-suggestions StButton.ibus-osk-mode {

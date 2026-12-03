@@ -37,26 +37,48 @@ function alignText(text, bar, height, composition = false) {
     text.translation_y = Math.round(shift * scale) / scale;
 }
 
-function saveHeight(actor) {
-    return [actor.min_height, actor.natural_height,
-        actor.min_height_set, actor.natural_height_set];
-}
+// Allocate the aspect-constrained keys first so the candidate bar can use
+// their current bounds in the same layout pass.
+const KeyboardContent = GObject.registerClass(class IbusOskKeyboardContent extends St.Widget {
+    _init(bar, keys) {
+        super._init({x_expand: true, y_expand: true});
+        this._bar = bar;
+        this._keys = keys;
+    }
 
-function restoreHeight(actor, values) {
-    [actor.min_height, actor.natural_height,
-        actor.min_height_set, actor.natural_height_set] = values;
-}
+    vfunc_get_preferred_width(forHeight) {
+        const [barHeight] = this._bar.get_preferred_height(-1);
+        return this._keys.get_preferred_width(forHeight < 0 ? -1 : Math.max(0, forHeight - barHeight));
+    }
+
+    vfunc_get_preferred_height(forWidth) {
+        const [barHeight] = this._bar.get_preferred_height(forWidth);
+        const [keyMin, keyNatural] = this._keys.get_preferred_height(forWidth);
+        return [barHeight + keyMin, barHeight + keyNatural];
+    }
+
+    vfunc_allocate(box) {
+        this.set_allocation(box);
+        const width = box.get_width();
+        const height = box.get_height();
+        const [barHeight] = this._bar.get_preferred_height(width);
+        const split = Math.min(height, barHeight);
+        this._keys.allocate(new Clutter.ActorBox({x1: 0, y1: split, x2: width, y2: height}));
+        this._bar.allocate(new Clutter.ActorBox({x1: 0, y1: 0, x2: width, y2: split}));
+    }
+});
 
 export const CandidateBar = GObject.registerClass(class IbusOskOptimizationCandidateBar extends St.Widget {
     _init(keyboard, changePage, toggleMode, queueRefresh) {
         super._init({x_expand: true});
         const row = keyboard._suggestions;
         this._keyboard = keyboard;
-        this._originalOffsets = new WeakMap();
+        this._originalCandidates = new WeakMap();
         const preedit = new St.BoxLayout({
             style_class: 'word-suggestions ibus-osk-preedit',
             x_expand: false,
             reactive: false,
+            clip_to_allocation: true,
         });
         const label = new St.Label({
             text: '',
@@ -97,43 +119,73 @@ export const CandidateBar = GObject.registerClass(class IbusOskOptimizationCandi
 
         Object.assign(this, {row, preedit, label, pager, modeButton, previousButton, nextButton});
         this._originalRow = {expand: row.x_expand, clip: row.clip_to_allocation,
-            height: saveHeight(row), hadClass: row.has_style_class_name('ibus-osk-candidates')};
+            hadClass: row.has_style_class_name('ibus-osk-candidates')};
         // Keep the Pinyin outside the native Suggestions actor: clear() and
         // setVisible() must continue to affect candidate buttons only.
-        keyboard.insert_child_below(this, row);
+        const keys = keyboard._aspectContainer;
+        this._content = new KeyboardContent(this, keys);
+        keyboard.insert_child_below(this._content, row);
         keyboard.remove_child(row);
+        keyboard.remove_child(keys);
+        this._content.add_child(this);
+        this._content.add_child(keys);
         this.add_child(preedit);
         row.x_expand = true;
         row.clip_to_allocation = true;
         row.add_style_class_name('ibus-osk-candidates');
         this.add_child(row);
         this.add_child(pager);
-        const keys = keyboard._aspectContainer;
-        keys.connectObject('notify::allocation', () => this.queue_relayout(), this);
-        for (const actor of [row, preedit, pager]) {
-            actor.connectObject('style-changed', () => {
-                if (!this._measuring)
-                    queueRefresh();
-            }, this);
-        }
+        this._heightProbe = new St.BoxLayout({
+            style_class: row.style_class,
+            visible: false,
+        });
+        this._heightProbe.add_child(new St.Button({label: SAMPLE}));
+        this.add_child(this._heightProbe);
+
+        row.connectObject('child-added', (_row, button) => this._prepareCandidate(button), this);
+        for (const button of row.get_children())
+            this._prepareCandidate(button);
+
+        for (const actor of [this._heightProbe, pager])
+            actor.connectObject('style-changed', queueRefresh, this);
+    }
+
+    _prepareCandidate(button) {
+        const child = button.get_child();
+        const text = child?.clutter_text ?? child;
+        if (!(text instanceof Clutter.Text) || this._originalCandidates.has(text))
+            return;
+
+        this._originalCandidates.set(text, {
+            ellipsize: text.ellipsize,
+            translation: text.translation_y,
+        });
+        text.ellipsize = Pango.EllipsizeMode.END;
     }
 
     detach() {
         const {row, _keyboard: keyboard, _originalRow: original} = this;
+        row.disconnectObject(this);
         for (const button of row.get_children()) {
             const child = button.get_child();
             const text = child?.clutter_text ?? child;
-            if (this._originalOffsets.has(text))
-                text.translation_y = this._originalOffsets.get(text);
+            const saved = this._originalCandidates.get(text);
+            if (saved) {
+                text.ellipsize = saved.ellipsize;
+                text.translation_y = saved.translation;
+            }
         }
         this.remove_child(row);
-        keyboard.insert_child_below(row, this);
-        this.destroy();
+        const keys = keyboard._aspectContainer;
+        const content = this._content;
+        content.remove_child(keys);
+        keyboard.insert_child_below(row, content);
+        keyboard.insert_child_above(keys, content);
+        content.destroy();
         row.x_expand = original.expand;
         row.clip_to_allocation = original.clip;
         if (!original.hadClass)
             row.remove_style_class_name('ibus-osk-candidates');
-        restoreHeight(row, original.height);
     }
 
     setComposition(text, candidates) {
@@ -149,38 +201,27 @@ export const CandidateBar = GObject.registerClass(class IbusOskOptimizationCandi
     }
 
     setMode(mode) {
-        this.modeButton.visible = !!mode;
+        this.modeButton.opacity = mode ? 255 : 0;
         this.modeButton.reactive = !!mode?.activate;
-        const label = mode?.label ?? '';
+        const label = mode?.label ?? '中/英';
         if (this.modeButton.label !== label)
             this.modeButton.label = label;
         this.modeButton.accessible_name = mode?.name ?? '';
     }
 
-    measure() {
-        const {row, preedit, pager} = this;
-        const sample = new St.Button({label: SAMPLE, opacity: 0, reactive: false, can_focus: false});
-        this._measuring = true;
-        try {
-            // Actor height requests use stage pixels. Measure themed content
-            // before imposing a shared height on the three regions.
-            row.set_height(-1);
-            pager.set_height(-1);
-            row.ensure_style();
-            row.add_child(sample);
-            const [rowMin, rowNatural] = row.get_preferred_height(-1);
-            const [pagerMin, pagerNatural] = pager.get_preferred_height(-1);
-            const height = Math.ceil(Math.max(rowMin, rowNatural, pagerMin, pagerNatural));
-            for (const actor of [row, preedit, pager, this])
-                actor.set_height(height);
-        } finally {
-            sample.destroy();
-            this._measuring = false;
-        }
-    }
-
     vfunc_get_preferred_width() {
         return [0, 0];
+    }
+
+    vfunc_get_preferred_height() {
+        if (!this._heightProbe || !this.pager)
+            return [0, 0];
+
+        // Keep height independent of the transient candidates and their fonts.
+        const [, rowHeight] = this._heightProbe.get_preferred_height(-1);
+        const [, pagerHeight] = this.pager.get_preferred_height(-1);
+        const height = Math.ceil(Math.max(rowHeight, pagerHeight));
+        return [height, height];
     }
 
     vfunc_allocate(box) {
@@ -203,25 +244,26 @@ export const CandidateBar = GObject.registerClass(class IbusOskOptimizationCandi
         const pagerLeft = pagerRight - pagerWidth;
         const gutter = Math.max(pagerWidth, Math.min(keyWidth * 0.25,
             Math.max(120 * scale, pagerWidth + 8 * scale)));
-        const [, natural] = row.get_preferred_width(-1);
-        const rowWidth = Math.min(natural, Math.max(0, keyWidth - 2 * gutter));
-        const left = Math.round(start + (keyWidth - rowWidth) / 2);
+        const [minimum, natural] = row.get_preferred_width(-1);
+        const centeredWidth = Math.max(0, keyWidth - 2 * gutter);
+        const candidates = row.get_children().filter(button => button.visible);
+        const candidateSpace = keyWidth - pagerWidth;
+        const touchWidth = Math.min(candidates.length * 38 * scale, candidateSpace - 48 * scale);
+        const rowWidth = Math.min(natural, candidateSpace, Math.max(centeredWidth, minimum, touchWidth));
+        const left = Math.min(Math.round(start + (keyWidth - rowWidth) / 2), pagerLeft - rowWidth);
         row.allocate(new Clutter.ActorBox({x1: left, y1: 0,
             x2: left + rowWidth, y2: height}));
         preedit.allocate(new Clutter.ActorBox({x1: start, y1: 0,
-            x2: start + gutter, y2: height}));
+            x2: Math.min(start + gutter, left), y2: height}));
         pager.allocate(new Clutter.ActorBox({x1: pagerLeft, y1: 0,
             x2: pagerRight, y2: height}));
 
         alignText(this.label.clutter_text, this, height, true);
-        for (const button of row.get_children()) {
+        for (const button of candidates) {
             const child = button.get_child();
             const text = child?.clutter_text ?? child;
-            if (!text?.get_layout)
-                continue;
-            if (!this._originalOffsets.has(text))
-                this._originalOffsets.set(text, text.translation_y);
-            alignText(text, this, height);
+            if (text instanceof Clutter.Text)
+                alignText(text, this, height);
         }
         for (const button of pager.get_children()) {
             if (!button.visible)
